@@ -816,7 +816,12 @@ func (t *DTLSTransport) Stop() error {
 		t.iceTransport.notifyConnectionChanged()
 	}
 
-	// Try closing everything and collect the errors
+	return t.closeResources(conn, simulcastStreams)
+}
+
+// closeResources closes the SRTP sessions, the simulcast streams and the DTLS
+// connection, and returns their errors.
+func (t *DTLSTransport) closeResources(conn *detacheddtls.Conn, simulcastStreams []simulcastStreamPair) error {
 	var closeErrs []error
 
 	if srtpSession, err := t.getSRTPSession(); err == nil && srtpSession != nil {
