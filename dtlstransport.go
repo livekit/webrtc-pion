@@ -726,6 +726,11 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
 	if err == nil && len(t.remoteCertificate) == 0 {
 		err = errNoRemoteCertificate
 	}
+	// The handshake is over either way, so ICE stops carrying DTLS on STUN.
+	if t.api.settingEngine.enableSped {
+		t.iceTransport.Piggyback(nil, true)
+		t.iceTransport.SetDtlsCallback(nil)
+	}
 	if err != nil {
 		t.lock.Unlock()
 
@@ -733,10 +738,6 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
 	}
 	t.srtpProtectionProfile = srtpProtectionProfile
 	t.state = DTLSTransportStateConnected
-	if t.api.settingEngine.enableSped {
-		t.iceTransport.Piggyback(nil, true)
-		t.iceTransport.SetDtlsCallback(nil)
-	}
 
 	// SRTP starts once media is negotiated, so data-only connections have no SRTP sessions.
 	t.srtpCanStart = true
@@ -876,7 +877,7 @@ func (t *DTLSTransport) ensureICEConn() error {
 }
 
 // storeSimulcastStream keeps the streams so that Stop can close them.
-// It returns false if the transport has already stopped.
+// It returns false if the transport has already stopped or closed.
 func (t *DTLSTransport) storeSimulcastStream(
 	srtpReadStream *srtp.ReadStreamSRTP,
 	srtcpReadStream *srtp.ReadStreamSRTCP,
@@ -884,7 +885,7 @@ func (t *DTLSTransport) storeSimulcastStream(
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	if t.stopped {
+	if t.stopped || t.state == DTLSTransportStateClosed {
 		return false
 	}
 
