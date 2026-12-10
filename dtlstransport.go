@@ -727,10 +727,7 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
 		err = errNoRemoteCertificate
 	}
 	// The handshake is over either way, so ICE stops carrying DTLS on STUN.
-	if t.api.settingEngine.enableSped {
-		t.iceTransport.Piggyback(nil, true)
-		t.iceTransport.SetDtlsCallback(nil)
-	}
+	t.stopSped()
 	if err != nil {
 		t.lock.Unlock()
 
@@ -761,6 +758,9 @@ func (t *DTLSTransport) failStart(err error) error {
 	conn := t.conn
 	t.conn, t.dtlsConn = nil, nil
 	t.lock.Unlock()
+	// The PeerConnection may outlive a failed handshake (DisableCloseByDTLS), so
+	// ICE must stop piggybacking stale flights and feeding the dead conn.
+	t.stopSped()
 	if failed {
 		t.onStateChange(DTLSTransportStateFailed)
 	}
@@ -769,6 +769,18 @@ func (t *DTLSTransport) failStart(err error) error {
 	}
 
 	return err
+}
+
+// stopSped ends DTLS-in-STUN on the ICE transport. It is idempotent.
+func (t *DTLSTransport) stopSped() {
+	if !t.api.settingEngine.enableSped {
+		return
+	}
+	// A closed ICE transport has no agent left to piggyback on.
+	if t.iceTransport.State() != ICETransportStateClosed {
+		t.iceTransport.Piggyback(nil, true)
+	}
+	t.iceTransport.SetDtlsCallback(nil)
 }
 
 func srtpProtectionProfileFromDTLSConn(dtlsConn *dtls.DetachedConn) (srtp.ProtectionProfile, error) {

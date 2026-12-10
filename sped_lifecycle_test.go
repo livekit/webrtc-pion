@@ -6,12 +6,16 @@
 package webrtc
 
 import (
+	"net"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pion/ice/v4"
 	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -280,4 +284,64 @@ func TestSpedICERestartKeepsMedia(t *testing.T) {
 			closePairNow(t, offer, answer)
 		})
 	}
+}
+
+// TestSpedFailedHandshakeStopsSped checks that a failed SPED handshake takes SPED
+// off ICE. With DisableCloseByDTLS (as LiveKit sets it) the PeerConnection stays
+// open after the failure, so a leftover callback would keep feeding the dead conn.
+func TestSpedFailedHandshakeStopsSped(t *testing.T) {
+	lim := test.TimeOut(30 * time.Second)
+	defer lim.Stop()
+	report := test.CheckRoutines(t)
+	defer report()
+
+	newPC := func() *PeerConnection {
+		se := SettingEngine{}
+		se.EnableSped(true)
+		se.DisableCloseByDTLS(true)
+		// Loopback only, so VPN/TUN interfaces on the host can't stall the handshake.
+		se.SetNetworkTypes([]NetworkType{NetworkTypeUDP4})
+		se.SetIncludeLoopbackCandidate(true)
+		se.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
+		pc, err := NewAPI(WithSettingEngine(se)).NewPeerConnection(Configuration{})
+		require.NoError(t, err)
+
+		return pc
+	}
+	offer, answer := newPC(), newPC()
+
+	failed := make(chan struct{})
+	var once sync.Once
+	answer.SCTP().Transport().OnStateChange(func(s DTLSTransportState) {
+		if s == DTLSTransportStateFailed {
+			once.Do(func() { close(failed) })
+		}
+	})
+
+	// The answerer can't verify the offerer's certificate, so its handshake fails.
+	badFingerprint := regexp.MustCompile(`(a=fingerprint:sha-256 )[0-9A-Fa-f:]+`)
+	require.NoError(t, signalPairWithModification(offer, answer, func(s string) string {
+		return badFingerprint.ReplaceAllString(s, "${1}"+strings.TrimSuffix(strings.Repeat("00:", 32), ":"))
+	}))
+
+	select {
+	case <-failed:
+	case <-time.After(20 * time.Second):
+		require.FailNow(t, "answer DTLS did not fail")
+	}
+
+	iceTransport := answer.dtlsTransport.iceTransport
+	iceTransport.dtlsCbLock.Lock()
+	cb := iceTransport.dtlsCallback
+	iceTransport.dtlsCbLock.Unlock()
+	assert.Nil(t, cb, "SPED DTLS callback still set after the handshake failed")
+
+	agent := iceTransport.gatherer.getAgent()
+	require.NotNil(t, agent)
+	state := reflect.ValueOf(agent).Elem().FieldByName("piggyback").FieldByName("state").Int()
+	assert.NotContains(t, []int64{int64(ice.PiggybackingStateTentative), int64(ice.PiggybackingStateConfirmed)},
+		state, "ICE still piggybacking DTLS after the handshake failed")
+
+	require.NoError(t, offer.Close())
+	require.NoError(t, answer.Close())
 }
