@@ -9,6 +9,7 @@ package detacheddtls
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -19,6 +20,9 @@ import (
 	"github.com/pion/webrtc/v4/internal/netconn"
 	"github.com/pion/webrtc/v4/internal/util"
 )
+
+// ErrNoAssociation reports an inbound datagram dropped because no DTLS association is set.
+var ErrNoAssociation = errors.New("datagram dropped, no DTLS association")
 
 // Config contains the transport operations used by a Conn.
 type Config struct {
@@ -231,7 +235,7 @@ func (c *Conn) HandleDatagram(packet []byte) error {
 	conn := c.dtlsConn
 	c.driveMu.Unlock()
 	if conn == nil {
-		return nil
+		return ErrNoAssociation
 	}
 
 	return c.handleDatagram(conn, packet)

@@ -36,3 +36,7 @@ func TestWriteDatagramsFallbackOnUnconsumed(t *testing.T) {
 	assert.NoError(t, conn.writeDatagrams([][]byte{{3}, {4}}))
 	assert.Equal(t, [][]byte{{3}, {4}}, written, "a declined flight must fall back to plain DTLS")
 }
+
+func TestHandleDatagramWithoutAssociation(t *testing.T) {
+	assert.ErrorIs(t, (&Conn{}).HandleDatagram([]byte{22}), ErrNoAssociation)
+}
