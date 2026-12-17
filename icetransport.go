@@ -68,6 +68,13 @@ type ICETransport struct {
 	dtlsCbLock   sync.Mutex
 	dtlsCallback func(packet []byte, rAddr net.Addr)
 
+	// spedAgent is the ICE agent for the SPED calls (Piggyback, ReportDtlsPacket).
+	// Those run on the ICE agent's task loop or under DTLSTransport's lock, so they
+	// must not take t.lock (held by renegotiation while it waits on that loop) or
+	// the gatherer's lock (held by ICEGatherer.close while it closes the agent).
+	// Set in StartContext, cleared in stop.
+	spedAgent atomic.Pointer[ice.Agent]
+
 	// Inbound DTLS packets the agent delivered before DTLSTransport configured
 	// its callback (SPED only)
 	pendingDTLSPackets []pendingDTLSPacket
@@ -154,6 +161,7 @@ func (t *ICETransport) StartContext(
 	if agent == nil {
 		return fmt.Errorf("%w: unable to start ICETransport", errICEAgentNotExist)
 	}
+	t.spedAgent.Store(agent)
 
 	t.dtlsCbLock.Lock()
 	existingCallback := t.dtlsCallback
@@ -352,6 +360,7 @@ func (t *ICETransport) GracefulStop() error {
 func (t *ICETransport) stop(shouldGracefullyClose bool) error {
 	t.lock.Lock()
 	t.setState(ICETransportStateClosed)
+	t.spedAgent.Store(nil)
 
 	if t.ctxCancel != nil {
 		t.ctxCancel()
@@ -818,11 +827,9 @@ func (t *ICETransport) setRemoteCredentials(newUfrag, newPwd string) error {
 }
 
 // Piggyback forwards a raw packet to the ICE Agent.
+// It does not take t.lock: see spedAgent.
 func (t *ICETransport) Piggyback(packet []byte, end bool) bool {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	agent := t.gatherer.getAgent()
+	agent := t.spedAgent.Load()
 	if agent == nil {
 		t.log.Warnf("%w: unable to Piggyback", errICEAgentNotExist)
 
@@ -832,11 +839,11 @@ func (t *ICETransport) Piggyback(packet []byte, end bool) bool {
 	return agent.Piggyback(packet, end)
 }
 
+// ReportDtlsPacket tells the ICE agent that a DTLS packet arrived over STUN, so
+// it can acknowledge it. It is called from the SPED DTLS callback on the ICE
+// agent's task loop, so it does not take t.lock: see spedAgent.
 func (t *ICETransport) ReportDtlsPacket(packet []byte) {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	agent := t.gatherer.getAgent()
+	agent := t.spedAgent.Load()
 	if agent == nil {
 		t.log.Warnf("%w: unable report DTLS packet", errICEAgentNotExist)
 
