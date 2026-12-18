@@ -6,6 +6,7 @@
 package webrtc
 
 import (
+	"net"
 	"reflect"
 	"strings"
 	"testing"
@@ -56,6 +57,43 @@ func TestForwardDTLSPacketDoesNotBlockOnTransportLock(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "forwardDTLSPacket blocked on t.lock — deadlock risk with renegotiation")
+	}
+}
+
+// TestSpedCallbackDoesNotBlockOnTransportLock guards the same deadlock as the
+// test above, for the full SPED callback that DTLSTransport installs: it calls
+// ReportDtlsPacket on the ICE agent's task loop, and DTLSTransport calls
+// Piggyback while holding its own lock. Neither may take t.lock, which
+// renegotiation (haveRemoteCredentialsChange, setRemoteCredentials) holds while
+// it waits on the agent's task loop. Here we hold t.lock and require both calls
+// to complete.
+func TestSpedCallbackDoesNotBlockOnTransportLock(t *testing.T) {
+	agent, err := ice.NewAgentWithOptions()
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, agent.Close()) }()
+
+	it := &ICETransport{}
+	it.spedAgent.Store(agent)
+	// The callback DTLSTransport.start installs when SPED is on.
+	it.dtlsCallback = func(packet []byte, _ net.Addr) {
+		it.ReportDtlsPacket(packet)
+	}
+
+	it.lock.Lock()
+	defer it.lock.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		it.forwardDTLSPacket([]byte{0x16, 0x00, 0x01}, nil)
+		it.Piggyback([]byte{0x16, 0x00, 0x02}, true)
+		it.Piggyback(nil, true)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "SPED callback or Piggyback blocked on t.lock: deadlock risk with renegotiation")
 	}
 }
 
