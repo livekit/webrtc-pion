@@ -1010,3 +1010,39 @@ a=ssrc:4281768245 msid:6ff05509-be96-4ef1-a74f-425e14720983 16d5d7fe-d076-4718-9
 		assert.Len(t, mediaEngine.negotiatedVideoCodecs, 2)
 	})
 }
+
+func TestMediaEngineHeaderExtensionIDReusedForDifferentURI(t *testing.T) {
+	report := test.CheckRoutines(t)
+	defer report()
+
+	const transportWideCCURI = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+
+	mediaEngine := &MediaEngine{}
+	assert.NoError(t, mediaEngine.RegisterHeaderExtension(
+		RTPHeaderExtensionCapability{URI: transportWideCCURI}, RTPCodecTypeVideo))
+	assert.NoError(t, mediaEngine.RegisterHeaderExtension(
+		RTPHeaderExtensionCapability{URI: transportWideCCURI}, RTPCodecTypeAudio))
+	assert.NoError(t, mediaEngine.RegisterHeaderExtension(
+		RTPHeaderExtensionCapability{URI: sdp.SDESMidURI}, RTPCodecTypeVideo))
+	assert.NoError(t, mediaEngine.RegisterHeaderExtension(
+		RTPHeaderExtensionCapability{URI: sdp.SDESMidURI}, RTPCodecTypeAudio))
+
+	// Video offered first: 4 -> transport-wide-cc, 9 -> sdes:mid.
+	assert.NoError(t, mediaEngine.updateHeaderExtension(4, transportWideCCURI, RTPCodecTypeVideo))
+	assert.NoError(t, mediaEngine.updateHeaderExtension(9, sdp.SDESMidURI, RTPCodecTypeVideo))
+
+	// Video unpublished. The first audio offer reuses ID 4 for sdes:mid and
+	// moves transport-wide-cc to ID 3.
+	assert.NoError(t, mediaEngine.updateHeaderExtension(4, sdp.SDESMidURI, RTPCodecTypeAudio))
+	assert.NoError(t, mediaEngine.updateHeaderExtension(3, transportWideCCURI, RTPCodecTypeAudio))
+
+	negotiatedAt4 := mediaEngine.negotiatedHeaderExtensions[4]
+	assert.Equal(t, sdp.SDESMidURI, negotiatedAt4.uri)
+	assert.True(t, negotiatedAt4.isAudio)
+	assert.False(t, negotiatedAt4.isVideo)
+
+	negotiatedAt3 := mediaEngine.negotiatedHeaderExtensions[3]
+	assert.Equal(t, transportWideCCURI, negotiatedAt3.uri)
+	assert.True(t, negotiatedAt3.isAudio)
+	assert.False(t, negotiatedAt3.isVideo)
+}

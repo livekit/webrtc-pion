@@ -567,7 +567,7 @@ func (m *MediaEngine) updateHeaderExtension(id int, extension string, typ RTPCod
 	for _, localExtension := range m.headerExtensions {
 		if localExtension.uri == extension {
 			h := mediaEngineHeaderExtension{uri: extension, allowedDirections: localExtension.allowedDirections}
-			if existingValue, ok := m.negotiatedHeaderExtensions[id]; ok {
+			if existingValue, ok := m.negotiatedHeaderExtensions[id]; ok && existingValue.uri == extension {
 				h = existingValue
 			}
 
