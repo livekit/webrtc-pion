@@ -95,6 +95,10 @@ linters:
           pkg: ^testing$
           msg: use testify/assert instead
       analyze-types: true
+    gomoddirectives:
+      # This fork builds against livekit/ice, which carries the SPED changes.
+      replace-allow-list:
+        - github.com/pion/ice/v4
     gomodguard:
       blocked:
         modules:

@@ -68,6 +68,13 @@ type ICETransport struct {
 	dtlsCbLock   sync.Mutex
 	dtlsCallback func(packet []byte, rAddr net.Addr)
 
+	// spedAgent is the ICE agent for the SPED calls (Piggyback, ReportDtlsPacket).
+	// Those run on the ICE agent's task loop or under DTLSTransport's lock, so they
+	// must not take t.lock (held by renegotiation while it waits on that loop) or
+	// the gatherer's lock (held by ICEGatherer.close while it closes the agent).
+	// Set in StartContext, cleared in stop.
+	spedAgent atomic.Pointer[ice.Agent]
+
 	// Inbound DTLS packets the agent delivered before DTLSTransport configured
 	// its callback (SPED only)
 	pendingDTLSPackets []pendingDTLSPacket
@@ -154,6 +161,7 @@ func (t *ICETransport) StartContext(
 	if agent == nil {
 		return fmt.Errorf("%w: unable to start ICETransport", errICEAgentNotExist)
 	}
+	t.spedAgent.Store(agent)
 
 	t.dtlsCbLock.Lock()
 	existingCallback := t.dtlsCallback
@@ -319,22 +327,38 @@ func (t *ICETransport) forwardDTLSPacket(packet []byte, rAddr net.Addr) {
 // restart is not exposed currently because ORTC has users create a whole new ICETransport
 // so for now lets keep it private so we don't cause ORTC users to depend on non-standard APIs.
 func (t *ICETransport) restart() error {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	agent := t.gatherer.getAgent()
+	gatherer, agent := t.gathererAndAgent()
 	if agent == nil {
 		return fmt.Errorf("%w: unable to restart ICETransport", errICEAgentNotExist)
 	}
 
+	// Not under t.lock: Restart waits on the agent's task loop (see gathererAndAgent).
 	if err := agent.Restart(
-		t.gatherer.api.settingEngine.candidates.UsernameFragment,
-		t.gatherer.api.settingEngine.candidates.Password,
+		gatherer.api.settingEngine.candidates.UsernameFragment,
+		gatherer.api.settingEngine.candidates.Password,
 	); err != nil {
 		return err
 	}
 
-	return t.gatherer.Gather()
+	return gatherer.Gather()
+}
+
+// gathererAndAgent returns the gatherer and its ICE agent, read under t.lock.
+//
+// Callers must not hold t.lock while they call an agent method that waits on
+// the agent's task loop (GetRemoteUserCredentials, SetRemoteCredentials,
+// Restart, AddRemoteCandidate): code on that loop takes t.lock (the SPED DTLS
+// callback reaches getConn through the DTLS connection), so holding it there
+// deadlocks.
+func (t *ICETransport) gathererAndAgent() (*ICEGatherer, *ice.Agent) {
+	t.lock.RLock()
+	defer t.lock.RUnlock()
+
+	if t.gatherer == nil {
+		return nil, nil
+	}
+
+	return t.gatherer, t.gatherer.getAgent()
 }
 
 // Stop irreversibly stops the ICETransport.
@@ -352,6 +376,7 @@ func (t *ICETransport) GracefulStop() error {
 func (t *ICETransport) stop(shouldGracefullyClose bool) error {
 	t.lock.Lock()
 	t.setState(ICETransportStateClosed)
+	t.spedAgent.Store(nil)
 
 	if t.ctxCancel != nil {
 		t.ctxCancel()
@@ -425,13 +450,13 @@ func (t *ICETransport) Role() ICERole {
 // SetRemoteCandidates sets the sequence of candidates associated with the remote ICETransport.
 func (t *ICETransport) SetRemoteCandidates(remoteCandidates []ICECandidate) error {
 	t.lock.RLock()
-	defer t.lock.RUnlock()
-
-	if err := t.ensureGatherer(); err != nil {
+	err := t.ensureGatherer()
+	t.lock.RUnlock()
+	if err != nil {
 		return err
 	}
 
-	agent := t.gatherer.getAgent()
+	_, agent := t.gathererAndAgent()
 	if agent == nil {
 		return fmt.Errorf("%w: unable to set remote candidates", errICEAgentNotExist)
 	}
@@ -452,15 +477,15 @@ func (t *ICETransport) SetRemoteCandidates(remoteCandidates []ICECandidate) erro
 
 // AddRemoteCandidate adds a candidate associated with the remote ICETransport.
 func (t *ICETransport) AddRemoteCandidate(remoteCandidate *ICECandidate) error {
-	t.lock.RLock()
-	defer t.lock.RUnlock()
-
 	var (
 		candidate ice.Candidate
 		err       error
 	)
 
-	if err = t.ensureGatherer(); err != nil {
+	t.lock.RLock()
+	err = t.ensureGatherer()
+	t.lock.RUnlock()
+	if err != nil {
 		return err
 	}
 
@@ -470,7 +495,7 @@ func (t *ICETransport) AddRemoteCandidate(remoteCandidate *ICECandidate) error {
 		}
 	}
 
-	agent := t.gatherer.getAgent()
+	_, agent := t.gathererAndAgent()
 	if agent == nil {
 		return fmt.Errorf("%w: unable to add remote candidates", errICEAgentNotExist)
 	}
@@ -500,10 +525,7 @@ func (t *ICETransport) GetLocalParameters() (ICEParameters, error) {
 // GetRemoteParameters returns an IceParameters object which provides information
 // uniquely identifying the remote peer for the duration of the ICE session.
 func (t *ICETransport) GetRemoteParameters() (ICEParameters, error) {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	agent := t.gatherer.getAgent()
+	_, agent := t.gathererAndAgent()
 	if agent == nil {
 		return ICEParameters{}, fmt.Errorf("%w: unable to get remote parameters", errICEAgentNotExist)
 	}
@@ -789,10 +811,7 @@ func (t *ICETransport) Stats() TransportStats {
 }
 
 func (t *ICETransport) haveRemoteCredentialsChange(newUfrag, newPwd string) bool {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	agent := t.gatherer.getAgent()
+	_, agent := t.gathererAndAgent()
 	if agent == nil {
 		return false
 	}
@@ -806,10 +825,7 @@ func (t *ICETransport) haveRemoteCredentialsChange(newUfrag, newPwd string) bool
 }
 
 func (t *ICETransport) setRemoteCredentials(newUfrag, newPwd string) error {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	agent := t.gatherer.getAgent()
+	_, agent := t.gathererAndAgent()
 	if agent == nil {
 		return fmt.Errorf("%w: unable to SetRemoteCredentials", errICEAgentNotExist)
 	}
@@ -818,11 +834,9 @@ func (t *ICETransport) setRemoteCredentials(newUfrag, newPwd string) error {
 }
 
 // Piggyback forwards a raw packet to the ICE Agent.
+// It does not take t.lock: see spedAgent.
 func (t *ICETransport) Piggyback(packet []byte, end bool) bool {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	agent := t.gatherer.getAgent()
+	agent := t.spedAgent.Load()
 	if agent == nil {
 		t.log.Warnf("%w: unable to Piggyback", errICEAgentNotExist)
 
@@ -832,11 +846,11 @@ func (t *ICETransport) Piggyback(packet []byte, end bool) bool {
 	return agent.Piggyback(packet, end)
 }
 
+// ReportDtlsPacket tells the ICE agent that a DTLS packet arrived over STUN, so
+// it can acknowledge it. It is called from the SPED DTLS callback on the ICE
+// agent's task loop, so it does not take t.lock: see spedAgent.
 func (t *ICETransport) ReportDtlsPacket(packet []byte) {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-
-	agent := t.gatherer.getAgent()
+	agent := t.spedAgent.Load()
 	if agent == nil {
 		t.log.Warnf("%w: unable report DTLS packet", errICEAgentNotExist)
 
